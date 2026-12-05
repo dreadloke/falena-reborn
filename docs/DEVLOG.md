@@ -11666,3 +11666,109 @@ area entry's name pointer (word at 0x4B1380) leads to "　001" at 0x6DEA68, a st
 (the Japanese showed the same). When the room opens, `debugRoomTownArea001`
 (`runtime/suikoden5_turbo.cpp`) points that word at the area list string at 0x4A6350, which the
 table makes "001 Palace", if the word and the string are as expected. Checked: `dbg-en-town-3289`.
+
+## Game thread: register locals (2026-12-05)
+
+From the survey of other PS2 ports (`docs/research/ps2-ports-60fps-survey.md`): God of War's
+PS2Recomp patch 08 (Vnnc1/gow-native-pc, from KillzoneRecomp's patch 0017) keeps the guest GPRs a
+function uses in C++ locals and measured -22% on its game thread. Translated code reads and writes
+`ctx->r[]` for every instruction, and every store through `rdram` (which may alias anything) makes
+the compiler reload them.
+
+**Prototype** (`tools/codegen_locals.py`, `runtime/suikoden5_cg.h`): a pass over a finished
+generated tree (after `fix_generated_tree`, so the R5900 rewrites keep working on the classic text;
+no PS2Recomp patch). A function body is cut at depth 0 into chunks (one per label, one per top-level
+instruction; a branch with its delay slot is one). Chunks that only compute use `gprN` / `gprhN`
+locals (`L_GPR_*`, `L_SET_GPR_*`; loads through inline functions, since the classic `READn` lambdas
+would capture the locals). Chunks that hand `ctx` on (guest calls, returns, syscalls, stubs, runtime
+calls other than loads, stores and the checkpoint) stay classic between `PS2_FLUSH()` (written
+locals -> ctx) and `PS2_RELOAD()`; their gotos reload first. The loop checkpoint writes back only
+when it returns (`checkpointDue` runs no guest code). `ctx->pc` stores are unchanged. Memory
+accesses keep their form: the runtime's I/O paths never read the GPRs. Main program: 12,387 of
+13,442 functions rewritten (the rest use no register), 935,365 chunks on locals, 67,185 synced;
+overlays 5,242 of 5,666. Tests: `tests/test_codegen_locals.py`; 1,248 rewritten files checked with
+`g++ -fsyntax-only`.
+
+**Builds:** the rewrite is a copy (`private/cg-locals/generated` and `generated-ovl`), built with the
+new `build-windows.ps1 -GeneratedDir` into its own folder; a classic build of the same commit beside
+it. MSVC: the exe 211 MB against 276 MB, the full build 17 against 21 minutes (12 jobs). The smoke
+test passed on the locals build (`smoke-title-3384`..`smoke-memcard-3388`, pictures against the
+references); the classic build's save states load unchanged (the fingerprint is the function starts).
+
+**Measured** (story Lordlake walk of "Issue #13", `--fps60 --settings none`, A classic / B locals
+alternated, run lock held, power-plan cap, reset to 100 after):
+
+| Cap | A, classic (median, min) | B, register locals (median, min) | Attempts |
+|---|---|---|---|
+| 74% | 52.5 (43.5), 56.3 (52.8), 56.1 (52.8) | 59.9 (59.4), 59.9 (59.4), 59.9 (59.4) | `cgloc-*-cap74` 3389-3394 |
+| 66% | 49.7 (46.9), 49.5 (47.4) | 55.9 (52.1), 55.8 (53.2) | `cgloc-*-cap66` 3395-3398 |
+
+At 74% the locals build holds the 60 limit throughout (worst second 59.4); at 66%, where the game
+thread limits both, +6.3 flips/s (+12.7%), worst seconds +5-6. VBlanks/s 59.9 in every run; every
+run exited by its `quit` step. The classic numbers match "Game thread: dead PC stores" (49.5-49.9
+at 66%).
+
+**Wired in** (user decision, same day): `fix_generated_tree` runs `codegen_locals.rewrite_file` last
+on every translated file, after its R5900 checks (which look for the classic text), for the main
+program and every overlay. `SUIKODEN_CODEGEN=classic` at recompile time leaves it out (diagnostics; a
+tree made so has another fingerprint and is refreshed once the variable is gone). The fingerprint
+(`project.py fixes-id`) also hashes `tools/codegen_locals.py`: `9f268874dca159f3` ->
+`0fcc79c00f945629`, so setup re-translates every existing folder once on update (`recompile
+--update`, `recompile-overlay`). Checked: the pass over the 19,126 files of the classic trees gives
+exactly the measured `private/cg-locals` copy, byte for byte. Tests: `RegisterLocalsInTreeTest`,
+`test_follows_the_register_locals_pass`. `codegen_locals.py SRC DST` stays for A/B copies of a
+classic tree with `build-windows.ps1 -GeneratedDir`. The shared `private/generated` stays classic
+until the branch is merged (then `project.py recompile --update` and the overlays, and the states
+re-checked).
+
+Not done yet: a long play session, the battle overlay and other scenes under the cap, the Linux
+build (g++ syntax-checked only), and cheaper write-backs (only the registers written since the last
+one, or none around calls the MIPS ABI keeps).
+
+## Game thread: write-backs and direct calls (2026-12-05)
+
+Follow-up of "Game thread: register locals", the next two items of the survey.
+
+**Write-backs** (`tools/codegen_locals.py`): the first version wrote back every register a function
+writes before each guest call and reloaded every register it uses after it (the largest function:
+34 values each way at each of its 146 calls). Two analyses over the chunk graph (each chunk to the
+next, and to the labels its gotos name) now decide each site:
+- *dirty* (forward): registers written since the last write-back; a call, a checkpoint return and
+  the function's end write back only those;
+- *live* (backward): registers whose local value may still be read, by code or by a later
+  write-back, before being written; a reload (after a call, and before each goto out of it) names
+  only those, and the prologue loads only those of the entry. A write counts as a kill only when it
+  starts a statement at depth 0 before any goto or return (a movz-like `if (...) SET` is not one).
+After the first JAL of `code_00433B48` only `s0`/`s1` are reloaded (14 before). The exe: 184 MB
+(locals v1 211, classic 276); g++ objects of the largest function 240 KB (classic 261, v1 338).
+
+**Direct calls** (`suikodenCallGuest`, `runtime/suikoden5_cg.h`; after God of War's patches 28-29):
+JAL and JALR sites (49,496 in the main program, 24,810 in the overlays) call one inline helper that
+looks the target up once in the main table and runs the same steps as `dispatchGuestBranch` with our
+return check (`runtime-integration.cmake`): the dispatch checkpoint, the call, the stop / return
+checks. Not done there: the second lookup (`hasFunction`, which for overlay addresses runs the
+overlay lookup) and the dispatch history ring (only in error reports). Targets outside the main
+table (overlays, missing functions) take the full dispatch; overrides live in the table and still
+apply. `codegen_locals.py --no-direct-calls` leaves them out.
+
+**Checked:** smoke test passed on both builds (`smoke-title-3399`..`-3403` write-backs,
+`-3404`..`-3408` with direct calls); 1,248 files plus the largest of each overlay through
+`g++ -fsyntax-only`; tests for the analyses (`tests/test_codegen_locals.py`). The pass as wired into
+`fix_generated_tree` gives the measured tree byte for byte (19,126 files); fingerprint
+`240da9fac6b16612`.
+
+**Measured** (story Lordlake walk as before; A classic, B locals v1, C + write-backs, D + direct
+calls; alternated, run lock held; two batches, `cgwb-*` 3409-3424 and `cgwb2-*` 3425-3442; median
+flips/s per run, runs disturbed by something else on the PC left out: `cgwb-a-cap66-3409` 35.9,
+`cgwb-b-cap66-3410` 49.2, `cgwb2-b-cap58-3440` 34.5 with VBlanks at 58.1):
+
+| Cap | A classic | B locals v1 | C write-backs | D + direct calls |
+|---|---|---|---|---|
+| 66% | 46.6 | 53.5, 54.0, 54.9, 52.9 (mean 53.8) | 53.5, 53.0, 55.6, 53.2, 54.4 (53.9) | 55.7, 56.5, 55.6, 55.0, 55.0 (55.6) |
+| 58% | 40.2, 40.5 | 45.4, 45.3, 47.2, 46.6 (46.1) | 46.2, 47.7, 45.5, 46.0, 44.8 (46.0) | 45.3, 46.7, 47.4, 45.8, 47.0 (46.4) |
+
+The write-backs alone measure nothing on the game thread (the stores and loads they save are cheap
+L1 traffic); they make the code a seventh smaller. Direct calls: +1.7 flips/s at 66% (every D run
+at or above every C run but one), +0.4 at 58%, within the spread there. Kept: both (D), the best or
+level everywhere. The classic run of this batch at 66% (46.6) is lower than the first measurement
+(49.6): the PC's state differs between sessions, so only runs of one batch compare.
